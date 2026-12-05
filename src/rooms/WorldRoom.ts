@@ -1,11 +1,12 @@
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { DISTANCE_MAX, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
+import { LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
 import { sanitizeProgress } from "../sanitize.js";
 import { accrue, rollWedge, spinStateFrom, type SpinState } from "../spin.js";
 import { claimDaily, dailyFields, dailyView, readDaily, rollDaily, type DailyState } from "../daily.js";
-import { applyAvatar, applyLoadout, applyPose } from "../presence.js";
+import { applyEmote, applyLook, applyPose } from "../presence.js";
+import { reportProgress, verifyAdReward, verifyToken, type BoxityUser } from "../boxity.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
 
 function sanitizeName(raw: unknown): string {
@@ -17,7 +18,7 @@ function sanitizePfp(raw: unknown): string {
 }
 
 /**
- * Room every client joins via `client.joinOrCreate("world", { userId, username })`. Loads and
+ * Room every client joins via `client.joinOrCreate("world", { token, username })`. Loads and
  * saves each signed-in player's progress (MongoDB, see db.ts) -- the client keeps no save of its
  * own, so this is the only place progress lives. The game is client-authoritative: no gameplay
  * rules live here, saves are only bounded (sanitize.ts). Full rooms spill into a fresh one
@@ -27,9 +28,11 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   state = new WorldState();
   maxClients = ROOM_MAX_CLIENTS;
 
-  // sessionId -> user id (Bloxity id). Deliberately NOT part of WorldState: it only gates this
-  // room's own Mongo reads/writes. Guests have no entry.
+  // sessionId -> verified Boxity user id: it gates this room's Mongo reads/writes. Guests have no
+  // entry.
   userIds = new Map<string, string>();
+  // sessionId -> count of identity checks started: only the newest one may land.
+  private checks = new Map<string, number>();
 
   // sessionIds that already got a progress/noProgress answer for their current identity.
   private identified = new Set<string>();
@@ -52,17 +55,18 @@ export class WorldRoom extends Room<{ state: WorldState }> {
 
       const userId = this.userIds.get(client.sessionId);
       if (!userId) return;
+      void reportProgress(userId, patch); // Boxity leaderboards + ribbons (never throws)
       const players = getPlayers();
       if (!players) return; // Mongo unset/unreachable -- degrade silently
-      // The personal best only ever goes up ($max), so a stale or replayed save can't lower it.
-      const { bestDistance, ...rest } = patch;
+      // The deepest zone cleared only ever goes up ($max), so a stale or replayed save can't lower it.
+      const { bestZone, ...rest } = patch;
       try {
         await players.updateOne(
           { _id: userId },
           {
             // Display name comes from this connection's own PlayerState, not `msg`.
             $set: { ...rest, username: p.username || "Player", updatedAt: new Date() },
-            ...(bestDistance !== undefined && { $max: { bestDistance } }),
+            ...(bestZone !== undefined && { $max: { bestZone } }),
             $setOnInsert: { version: 1 },
           },
           { upsert: true },
@@ -106,37 +110,29 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       client.send("spinResult", { ok: true, id: wedge.id, ...this.spinView(s, now) });
       await this.saveSpins(client.sessionId, s);
     },
-    // The sender's race, relayed through the roster so everyone draws them on the distance bar and
-    // podium: { racing, distance (studs this race) }, a few times a second while racing.
-    race: (client: Client, msg: { racing?: unknown; distance?: unknown }) => {
-      const p = this.state.players.get(client.sessionId);
-      if (!p) return;
-      p.racing = msg?.racing === true;
-      const d = msg?.distance;
-      p.distance = p.racing && typeof d === "number" && Number.isFinite(d) ? Math.min(DISTANCE_MAX, Math.max(0, d)) : 0;
-    },
-    // Presence (presence.ts): the sender's pose ~10x/s, its equipped gear and its Bloxity look,
-    // relayed through the roster so everyone draws them in the world (client remotePlayers.js).
+    // Presence (presence.ts): the sender's pose ~10x/s, its look and emote, relayed through the
+    // roster so everyone draws them (client remotePlayers.js).
     pose: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
       if (p) applyPose(p, msg);
     },
-    loadout: (client: Client, msg: unknown) => {
+    look: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
-      if (p) applyLoadout(p, msg);
+      if (p) applyLook(p, msg);
     },
-    setAvatar: (client: Client, msg: unknown) => {
+    emote: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
-      if (p) applyAvatar(p, msg);
+      if (p) applyEmote(p, msg);
+    },
+    // A rewarded ad finished: the client may grant the reward only if Boxity confirms its proof.
+    adReward: async (client: Client, msg: { rewardToken?: unknown }) => {
+      client.send("adRewardResult", { ok: await verifyAdReward(msg?.rewardToken) });
     },
     // Re-states identity after a login/logout that happens AFTER join (a guest who signs in
     // mid-session). The server answers with progress/noProgress for the new identity.
-    identify: (client: Client, msg: { username?: string; userId?: string; pfp?: string }) => {
+    identify: (client: Client, msg: { token?: unknown; username?: unknown; pfp?: unknown }) => {
       const p = this.state.players.get(client.sessionId);
-      if (!p) return;
-      if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
-      if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
-      if (typeof msg?.userId === "string") this.setUserId(client, p, msg.userId);
+      if (p) void this.identifyPlayer(client, p, msg);
     },
   };
 
@@ -148,7 +144,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }, LEADERBOARD_EVERY_MS);
   }
 
-  // `leaderboard` { boards: { rebirths|trophies|energy|playtime: [{ name, value }] }, ranks: { stat: n | null } }.
+  // `leaderboard` { boards: { rebirths|wins|level: [{ name, value }] }, ranks: { stat: n | null } }.
   private async sendLeaderboard(client: Client) {
     const userId = this.userIds.get(client.sessionId) ?? "";
     const [boards, ranks] = await Promise.all([topBoards(), ranksOf(userId)]);
@@ -160,16 +156,13 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }
   }
 
-  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; pose?: unknown; loadout?: unknown; avatar?: string }) {
+  onJoin(client: Client, options?: { token?: unknown; username?: unknown; pfp?: unknown; pose?: unknown; look?: unknown }) {
     const p = new PlayerState();
-    p.username = sanitizeName(options?.username);
-    p.pfp = sanitizePfp(options?.pfp);
     // Presence from the join options, so the others draw the newcomer right away.
     applyPose(p, options?.pose);
-    applyLoadout(p, options?.loadout);
-    applyAvatar(p, options);
+    applyLook(p, options?.look);
     this.state.players.set(client.sessionId, p);
-    this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
+    void this.identifyPlayer(client, p, options);
   }
 
   // A deliberate `room.leave()` closes with CONSENTED -- drop the player at once. Anything
@@ -208,6 +201,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.loaded.delete(sessionId);
     this.dailies.delete(sessionId);
     this.spinStates.delete(sessionId);
+    this.checks.delete(sessionId);
   }
 
   private spinView(s: SpinState, now: number) {
@@ -249,20 +243,53 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }
   }
 
-  // Client-trusted Bloxity user id (guest ids are dropped, see GUEST_ID_PREFIX). A forged id can
-  // only read/overwrite the SENDER's own save (there is no cross-player read in `saveProgress`).
-  // Called from both onJoin and `identify`; answers with progress / noProgress / serverError.
-  private setUserId(client: Client, p: PlayerState, raw: string) {
-    let userId = raw.slice(0, 128);
-    // Guests (client-made `guest-...` ids) get no identity: nothing is loaded or saved for them.
-    if (userId.startsWith(GUEST_ID_PREFIX)) userId = "";
+  // Who this player is, asked of Boxity: only a verified token gives an account (and so a save).
+  // No token or a refused one is a guest; the client's own ids are never used. Called from both
+  // onJoin and `identify`; answers with progress / noProgress / serverError.
+  private async identifyPlayer(client: Client, p: PlayerState, msg?: { token?: unknown; username?: unknown; pfp?: unknown }) {
+    const sid = client.sessionId;
+    const check = (this.checks.get(sid) ?? 0) + 1;
+    this.checks.set(sid, check);
+    const wasLoaded = this.loaded.delete(sid); // no writes until we know whose they are
+    if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
+    if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
+
+    const token = typeof msg?.token === "string" && msg.token.length <= 4096 ? msg.token : "";
+    let user: BoxityUser | null = null;
+    if (token) {
+      try {
+        user = await verifyToken(token);
+      } catch (err) {
+        console.warn("[WorldRoom] token verify failed", err);
+        if (this.checks.get(sid) !== check || this.state.players.get(sid) !== p) return;
+        this.userIds.delete(sid);
+        this.identified.delete(sid);
+        p.signedIn = false;
+        p.userId = "";
+        client.send("serverError", {});
+        return;
+      }
+    }
+    if (this.checks.get(sid) !== check || this.state.players.get(sid) !== p) return; // superseded or gone
+
+    if (user) {
+      p.username = sanitizeName(user.displayName || user.username) || p.username;
+      p.pfp = sanitizePfp(user.pfp) || p.pfp;
+    }
+    this.setUserId(client, p, (user?._id ?? "").slice(0, 128), wasLoaded);
+  }
+
+  private setUserId(client: Client, p: PlayerState, userId: string, wasLoaded: boolean) {
     const prev = this.userIds.get(client.sessionId) || "";
     // No change (e.g. a username-only identify) -- but the very first call must still answer.
-    if (userId === prev && this.identified.has(client.sessionId)) return;
+    if (userId === prev && this.identified.has(client.sessionId)) {
+      if (wasLoaded) this.loaded.add(client.sessionId);
+      return;
+    }
     this.identified.add(client.sessionId);
-    this.loaded.delete(client.sessionId); // no writes until the new identity's save is read
-    this.spinStates.delete(client.sessionId); // nor spins
+    this.spinStates.delete(client.sessionId); // no spins until the new identity's save is read
     p.signedIn = !!userId;
+    p.userId = userId;
 
     if (userId) {
       // Evict any OTHER live session already claiming this account, so one account never has
@@ -312,8 +339,10 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     const now = Date.now();
     const spin = spinStateFrom(doc, now);
     this.spinStates.set(client.sessionId, spin);
-    if (!doc) client.send("noProgress", { serverTime: now });
-    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), serverTime: now });
+    const saved = doc ? (sanitizeProgress(doc) ?? {}) : null;
+    if (!saved) client.send("noProgress", { signedIn: !!userId, serverTime: now });
+    else client.send("progress", { ...saved, serverTime: now });
+    if (userId) void reportProgress(userId, saved ?? {}, true);
     client.send("spins", this.spinView(spin, now));
 
     // Daily Reward: today's day unlocks on join (server clock), then the client gets the calendar.

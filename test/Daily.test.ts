@@ -47,7 +47,7 @@ describe("daily reward room", () => {
     const fake = fakePlayers([{ _id: "d1", dailyDay: 1, dailyLast: today - 1, dailyClaimed: [0], version: 1, updatedAt: new Date() }]);
     __setPlayersForTest(fake);
     const room = await colyseus.createRoom<WorldState>("world", {});
-    const c = await colyseus.connectTo(room, { userId: "d1" });
+    const c = await colyseus.connectTo(room, { token: "d1" });
     let daily: any = null;
     const results: any[] = [];
     c.onMessage("progress", () => {});
@@ -70,7 +70,7 @@ describe("daily reward room", () => {
     assert.deepStrictEqual((fake.docs.get("d1") as any).dailyClaimed, [0, 1]);
 
     // saveProgress can't touch the server-owned fields.
-    c.send("saveProgress", { trophies: 1, dailyDay: 7, dailyClaimed: [] });
+    c.send("saveProgress", { wins: 1, dailyDay: 7, dailyClaimed: [] });
     await sleep(150);
     assert.strictEqual((fake.docs.get("d1") as any).dailyDay, 2);
     assert.deepStrictEqual((fake.docs.get("d1") as any).dailyClaimed, [0, 1]);
