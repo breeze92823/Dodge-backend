@@ -8,6 +8,7 @@ export const PFP_MAX_LEN = 512;
 // Presence (presence.ts): the Boxity look JSON relayed for the others to draw and the pose bounds (|x|, |y| and z up to `xy` m; z down to -`z` m: The Run's lane
 // goes far down -Z; speed in m/s).
 export const AVATAR_MAX_LEN = 3000;
+export const PRESENCE_PETS_MAX = 3; // equipped pets drawn behind a player
 export const POSE_BOUNDS = { xy: 5000, z: 1e6, speed: 200 };
 
 // Colyseus drops the whole connection for a WebSocket message above this (default 4 KB).

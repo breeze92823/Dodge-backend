@@ -18,6 +18,7 @@ export const PlayerState = schema(
     avatar: t.string().default(""), // Boxity look JSON, "" = default
     form: t.string().default(""), // Dodge form id shown (client FORMS)
     evolve: t.uint8().default(0), // evolve level (implants)
+    pets: t.string().default(""), // equipped pet ids "a,b,c"
     emote: t.string().default(""), // playing Boxity emote id, "" = none
     emoteSeq: t.uint16().default(0),
   },

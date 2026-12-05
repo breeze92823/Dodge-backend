@@ -1,4 +1,4 @@
-import { AVATAR_MAX_LEN, ID_PATTERN, POSE_BOUNDS } from "./constants.js";
+import { AVATAR_MAX_LEN, ID_PATTERN, POSE_BOUNDS, PRESENCE_PETS_MAX } from "./constants.js";
 import type { PlayerState } from "./rooms/schema/WorldState.js";
 
 // Presence: what the other clients need to draw a player (client src/game/remotePlayers.js).
@@ -23,14 +23,15 @@ export function applyPose(p: PlayerState, msg: unknown): void {
   if (typeof m.air === "boolean") p.air = m.air;
 }
 
-// `look` { avatar, form, evolve }: the Boxity look as an opaque JSON string (ids and
-// proportions, never parsed here; "" = default) and the Dodge form + evolve level.
+// `look` { avatar, form, evolve, pets }: the Boxity look as an opaque JSON string (ids and
+// proportions, never parsed here; "" = default), the Dodge form + evolve level, equipped pet ids.
 export function applyLook(p: PlayerState, msg: unknown): void {
   const m = record(msg);
   if (!m) return;
   if (typeof m.avatar === "string" && m.avatar.length <= AVATAR_MAX_LEN) p.avatar = m.avatar;
   if (m.form === "" || isId(m.form)) p.form = m.form as string;
   if (finite(m.evolve)) p.evolve = clamp(Math.floor(m.evolve), 0, 255);
+  if (Array.isArray(m.pets)) p.pets = m.pets.filter(isId).slice(0, PRESENCE_PETS_MAX).join(",");
 }
 
 // `emote` { id }: a Boxity emote catalogue id ("" = stop). The counter restarts a repeat.
