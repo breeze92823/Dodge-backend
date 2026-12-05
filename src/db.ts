@@ -11,30 +11,30 @@ import { LEADERBOARD_STATS } from "./constants.js";
 export interface PlayerDoc {
   _id: string; // Bloxity user id -- see WorldRoom.ts (guests are never saved)
   username?: string; // display name as of the last save
-  trophies?: number; // Wins (the HUD's trophy counter, the shop currency)
-  gems?: number;
-  energy?: number; // lightning (rebirth.js), the race speed
+  // The client's src/game/state.js save (DEFAULTS).
+  dodge?: number; // the Dodge stat (main currency of training)
+  wins?: number; // Wins, the shop currency (every price is in Wins)
+  level?: number; // >= 1
+  xp?: number; // toward the next level
   rebirths?: number;
-  autoRebirth?: boolean;
-  bestDistance?: number; // personal best race, studs (only ever goes up)
-  playtime?: number; // s with the game visible
-  boats?: string[]; // owned boat ids (client BOATS.list)
-  boat?: string; // the equipped boat (an owned one)
-  engines?: string[]; // owned engine ids (client engine.js ENGINES)
-  engine?: string; // the equipped engine, "" = none
-  partners?: string[]; // owned partner ids (client PARTNER.partners)
-  partner?: string; // the equipped partner, "" = none
-  trails?: string[]; // owned trail ids (client TRAILS.list)
-  trail?: string; // the equipped trail, "" = none
-  pets?: SavedPet[]; // owned pets (client pets.js), at most PETS_MAX
-  petSlots?: number; // pets equipped at once
-  petStorage?: number; // pets owned at most
-  eggsSeen?: string[]; // pet kinds ever hatched (client eggs.js: the NEW! tag)
-  world?: string; // the world the player was in (client worlds.js WORLDS), "" = the start world
-  worldsUnlocked?: string[]; // worlds whose portal requirement was met once (they stay open)
-  giftTime?: number; // Online Gifts clock, s online this round
-  giftsClaimed?: number[]; // GIFTS.list indexes claimed this round
-  potions?: Record<string, number>; // potion id -> count (gifts.js)
+  evolve?: number; // EVOLVES index (implants)
+  owned?: string[]; // owned power-up ids (client POWER_UPS)
+  equipped?: string; // the equipped power-up (an owned one)
+  ability?: string; // the E skill (client ABILITIES id)
+  form?: string; // "auto" or a FORMS id
+  pets?: SavedPet[]; // owned pets, at most PETS_MAX, PETS_EQUIPPED equipped
+  petSeq?: number; // last pet uid handed out (>= every owned uid)
+  bestZone?: number; // deepest Run zone cleared (`$max`: never drops)
+  chips?: Record<string, number>; // banked lane chips, CHIPS id -> count
+  boosts?: Record<string, number>; // STORE.boosts id -> end time (epoch ms)
+  freeCrateAt?: number; // epoch ms the store's free crate is ready
+  freeGiftAt?: number; // epoch ms the free gift is ready
+  starter?: boolean; // Starter Pack bought
+  cyber?: boolean; // Cyber bundle bought
+  auto?: boolean; // AUTO (auto-punch) on
+  muted?: boolean; // all sound off
+  music?: boolean; // music on
+  stats?: Record<string, number>; // lifetime counters: dodges, parries, runs, bosses
   lastSeen?: number; // epoch ms of the last activity
   // Spin wheel (spin.ts): written only by the server's `spin` handler, never by saveProgress.
   spins?: number; // spins ready to use
@@ -47,12 +47,12 @@ export interface PlayerDoc {
   updatedAt: Date;
 }
 
-// One owned pet: its kind (client PETS.kinds key) and craft tier (index into PETS.tiers).
+// One owned pet (client givePet): unique uid, PETS id, the pod it hatched from, equipped.
 export interface SavedPet {
-  kind: string;
-  tier: number;
-  equipped: boolean;
-  locked: boolean;
+  uid: number;
+  id: string;
+  pod: string;
+  eq: boolean;
 }
 
 let client: MongoClient | null = null;
